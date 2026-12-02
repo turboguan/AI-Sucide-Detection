@@ -3,6 +3,7 @@
 Only synthetic aggregate counts. No arbitrary model code is executed on the host.
 """
 import argparse
+import ast
 import hashlib
 import json
 import math
@@ -19,6 +20,7 @@ from urllib.request import Request, urlopen
 
 from . import pilot
 from .literature import EvidenceIndex
+from .autonomous_lab import ROLES
 
 DEV = tuple(range(104, 208, 8))
 TEST = tuple(range(216, 260, 4))
@@ -101,6 +103,17 @@ def compile_method(spec):
     return TEMPLATE.replace('SPEC_JSON',repr(canonical(validate_spec(spec))),1)
 
 
+def trusted_compiler_source(source):
+    try:
+        line=source.splitlines()[1]
+        prefix='S = json.loads('
+        if not line.startswith(prefix) or not line.endswith(')'):return False
+        spec=json.loads(ast.literal_eval(line[len(prefix):-1]))
+        return source==compile_method(spec)
+    except (ValueError,SyntaxError,TypeError,IndexError,RecursionError):
+        return False
+
+
 def origin_payload(d, origin, train_ceiling):
     # Each process receives only the target covariates and past labels available at that origin.
     train=[{'week':int(t),'proxy':float(d['proxy'][t]),'count':int(d['y'][t])}
@@ -127,7 +140,7 @@ class Executor:
             raise ExecutionError('invalid_source')
         name=None
         if self.mode=='compiled-local':
-            if not compiled:
+            if not compiled or not trusted_compiler_source(source):
                 raise ExecutionError('untrusted_code_requires_docker')
             command=[sys.executable,'-I','-B','-c',source]
         else:
@@ -191,11 +204,13 @@ def score(d,origins,source,executor,compiled,train_ceiling):
 class Fixture:
     name='fixture'
     def ask(self,stage,context):
+        if stage=='team':return {'roles':['statistics','signals'] if context['attempt']==1 else ['statistics','engineering'],'rationale':'Scripted team assignment.'}
+        if stage=='expert':return {'rationale':'Scripted specialist recommendation for '+context['role']+'.'}
         if stage=='query':return {'query':'population count nowcasting delayed labels'}
         if stage=='propose':
             attempt=context['attempt']
             spec={**BASELINE,'family':'log_ridge','features':['season','proxy'],'ridge':-1 if attempt==1 else (1 if attempt==2 else 4)}
-            return {'hypothesis':'Synthetic proxy may add useful information.','rationale':'Scripted software test only.','spec':spec,'evidence_ids':[]}
+            return {'hypothesis':'Synthetic proxy may add useful information.','rationale':'Scripted software test only.','spec':spec,'evidence_ids':[x['id'] for x in context.get('literature',[])[:1]]}
         if stage=='review':
             return {'decision':'stop' if context['attempt']>=3 else 'revise','rationale':'Exercise correction and bounded revision.'}
         raise ValueError(stage)
@@ -207,7 +222,7 @@ class Live:
         if not self.key or not model:raise ValueError('configure_OPENAI_API_KEY_and_OPENAI_MODEL')
         self.name,self.code_mode,self.usage=model,code_mode,[]
     def ask(self,stage,context):
-        schema={'query':{'query':'short topical search'},'review':{'decision':'revise or stop','rationale':'method and leakage review'},
+        schema={'team':{'roles':['statistics'],'rationale':'team composition justification'},'expert':{'rationale':'specialist recommendation, assumptions and limitations'},'query':{'query':'short topical search'},'review':{'decision':'revise or stop','rationale':'method and leakage review'},
                 'propose':{'hypothesis':'testable hypothesis','rationale':'method and limitations','evidence_ids':[],
                            **({'spec':BASELINE} if self.code_mode=='spec' else {'source':'complete standard-library Python program'})}}[stage]
         system=('You are a research agent for synthetic aggregate weekly mortality nowcasting. No individual predictions or real-world claims. '
@@ -215,6 +230,7 @@ class Live:
                 'Return one JSON object matching the example keys. For code, read one JSON object from stdin: train rows contain week, proxy, count; target contains week, proxy only. '
                 'Print exactly {"mean":positive finite number between 0.01 and 10000}. Standard library only. No network, file access, external processes, or attempts to infer hidden labels. '
                 'For specs use family kernel or log_ridge, distinct features from season/proxy/trend, bandwidth .1-10, half_life 4-520, shrinkage 0-100, ridge .01-100. '
+                'Select one to three distinct roles from literature, statistics, signals, engineering, public_health when asked to form a team. Expert calls advise the PI; only PI proposes executable code. '
                 'The Poisson log score is a working evaluation distribution, not a claim that the data follow Poisson. State uncertainty and limitations.')
         msg={'stage':stage,'schema':schema,'context':context}
         body={'model':self.name,'messages':[{'role':'system','content':system},{'role':'user','content':canonical(msg)}],
@@ -225,8 +241,9 @@ class Live:
         return json.loads(result['choices'][0]['message']['content'])
 
 
-def mission(adapter,executor,out,seed=pilot.SEED,attempts=3,code_mode='spec',literature=None):
+def mission(adapter,executor,out,seed=pilot.SEED,attempts=3,code_mode='spec',literature=None,mode='single',budget=40):
     if not 1<=attempts<=5 or code_mode not in ('spec','python'):raise ValueError('invalid_run_settings')
+    if mode not in ('single','fixed','dynamic') or type(budget) is not int or not 1<=budget<=40:raise ValueError('invalid_organisation_or_budget')
     if code_mode=='python' and executor.mode!='docker':raise ValueError('untrusted_code_requires_docker')
     if code_mode=='python' and isinstance(adapter,Fixture):raise ValueError('fixture_supports_spec_only')
     out=Path(out);out.mkdir(parents=True,exist_ok=False)
@@ -236,12 +253,13 @@ def mission(adapter,executor,out,seed=pilot.SEED,attempts=3,code_mode='spec',lit
         with (out/'audit.jsonl').open('a',encoding='utf-8') as f:f.write(canonical(row)+'\n')
     def ask(stage,**context):
         nonlocal calls
+        if calls>=budget:raise RuntimeError('model_call_budget_exhausted')
         calls+=1
         result=adapter.ask(stage,context)
         if not isinstance(result,dict):raise ValueError('invalid_response')
         log('agent_output',stage=stage,response=result)
         return result
-    log('start',backend=adapter.name,execution=executor.mode,code_mode=code_mode,seed=seed,
+    log('start',backend=adapter.name,execution=executor.mode,code_mode=code_mode,seed=seed,mode=mode,call_budget=budget,
         development_origins=list(DEV),test_origins=list(TEST),literature_sha256=getattr(literature,'snapshot_sha256',None))
     try:
         base=compile_method(BASELINE)
@@ -255,7 +273,18 @@ def mission(adapter,executor,out,seed=pilot.SEED,attempts=3,code_mode='spec',lit
                 q=ask('query',attempt=i,feedback=feedback).get('query')
                 hits=literature.search(q,limit=5);log('literature',attempt=i,query=q,hits=hits)
             prior=[{k:v for k,v in c.items() if k!='source'} for c in candidates]
-            p=ask('propose',attempt=i,feedback=feedback,development=prior,literature=hits,
+            team=[] if mode=='single' else ['statistics','signals','engineering']
+            if mode=='dynamic':
+                assignment=ask('team',attempt=i,feedback=feedback,development=prior,literature=hits)
+                team=assignment.get('roles')
+                if not isinstance(team,list) or not 1<=len(team)<=3 or any(not isinstance(x,str) or x not in ROLES for x in team) or len(set(team))!=len(team):raise ValueError('invalid_team')
+            log('team',attempt=i,roles=team)
+            opinions=[]
+            for role in team:
+                opinion=ask('expert',role=role,attempt=i,feedback=feedback,development=prior,literature=hits)
+                if not isinstance(opinion.get('rationale'),str) or not opinion['rationale'].strip() or len(opinion['rationale'])>4000:raise ValueError('invalid_expert_opinion')
+                opinions.append({'role':role,'rationale':opinion['rationale']})
+            p=ask('propose',attempt=i,feedback=feedback,development=prior,literature=hits,team=team,opinions=opinions,
                   mission='Estimate weekly synthetic aggregate count using information available at each origin.')
             attempt_id='candidate_'+str(i)
             try:
@@ -276,7 +305,7 @@ def mission(adapter,executor,out,seed=pilot.SEED,attempts=3,code_mode='spec',lit
                 # Only bounded error categories, not raw worker stderr or secrets.
                 feedback='Candidate rejected: '+str(e)[:160]
                 log('candidate_rejected',id=attempt_id,reason=feedback)
-            review=ask('review',attempt=i,feedback=feedback,proposal=p,
+            review=ask('review',role='pi' if mode=='single' else 'reviewer',attempt=i,feedback=feedback,proposal=p,
                        development=[{k:v for k,v in c.items() if k!='source'} for c in candidates])
             if review.get('decision') not in ('stop','revise') or not isinstance(review.get('rationale'),str):
                 raise ValueError('invalid_review')
@@ -288,7 +317,7 @@ def mission(adapter,executor,out,seed=pilot.SEED,attempts=3,code_mode='spec',lit
               'development':[{k:v for k,v in c.items() if k!='source'} for c in candidates],
               'literature_sha256':getattr(literature,'snapshot_sha256',None),'test_origins':list(TEST),
               'selection_rule':'minimum development Poisson NLL; ties by ID',
-              'baseline_sha256':sha(base),'controller_sha256':sha(Path(__file__).read_text()),
+              'mode':mode,'call_budget':budget,'baseline_sha256':sha(base),'controller_sha256':sha(Path(__file__).read_text()),
               'generator_sha256':sha(Path(pilot.__file__).read_text()),'execution':executor.mode,'image':executor.image}
         save(out/'model_lock.json',lock)
         log('model_locked',selected=selected['id'],source_sha256=lock['source_sha256'])
@@ -303,7 +332,7 @@ def mission(adapter,executor,out,seed=pilot.SEED,attempts=3,code_mode='spec',lit
         save(out/'heldout_predictions.json',[{'week':t,'synthetic_count':y,'mean':mu,'baseline_mean':b[2]} for (t,y,mu),b in zip(rows,baseline_rows)])
         log('heldout_scored',metrics=result,baseline=baseline_result)
         summary={'status':'SYNTHETIC_FIXTURE_ONLY' if isinstance(adapter,Fixture) else 'SYNTHETIC_LIVE_ONLY',
-                 'backend':adapter.name,'code_mode':code_mode,'execution':executor.mode,'calls':calls,
+                 'backend':adapter.name,'code_mode':code_mode,'execution':executor.mode,'calls':calls,'mode':mode,'call_budget':budget,
                  'selected':selected['id'],'development':lock['development'],'heldout':result,'heldout_baseline':baseline_result,
                  'heldout_nll_delta_vs_baseline':result['nll']-baseline_result['nll'],
                  'generated_candidates_succeeded':len(candidates)-1,
@@ -337,11 +366,13 @@ def main():
     p.add_argument('--literature',type=Path)
     p.add_argument('--seed',type=int,default=pilot.SEED)
     p.add_argument('--attempts',type=int,default=3)
+    p.add_argument('--mode',choices=['single','fixed','dynamic'],default='single')
+    p.add_argument('--budget',type=int,default=40)
     a=p.parse_args()
     e=Executor(a.execution,a.image)
     adapter=Fixture() if a.backend=='fixture' else Live(a.model,a.code_mode)
     index=EvidenceIndex(a.literature) if a.literature else None
-    print(json.dumps(mission(adapter,e,a.out,a.seed,a.attempts,a.code_mode,index),indent=2))
+    print(json.dumps(mission(adapter,e,a.out,a.seed,a.attempts,a.code_mode,index,a.mode,a.budget),indent=2))
 
 
 if __name__=='__main__':main()
