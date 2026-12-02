@@ -287,7 +287,9 @@ def mission(adapter,executor,out,seed=pilot.SEED,attempts=3,code_mode='spec',lit
         lock={'selected':selected['id'],'source_sha256':sha(selected['source']),'seed':seed,'code_mode':code_mode,
               'development':[{k:v for k,v in c.items() if k!='source'} for c in candidates],
               'literature_sha256':getattr(literature,'snapshot_sha256',None),'test_origins':list(TEST),
-              'selection_rule':'minimum development Poisson NLL; ties by ID'}
+              'selection_rule':'minimum development Poisson NLL; ties by ID',
+              'baseline_sha256':sha(base),'controller_sha256':sha(Path(__file__).read_text()),
+              'generator_sha256':sha(Path(pilot.__file__).read_text()),'execution':executor.mode,'image':executor.image}
         save(out/'model_lock.json',lock)
         log('model_locked',selected=selected['id'],source_sha256=lock['source_sha256'])
         # No more adapter calls, and no held-out outcomes included in any prior input.
@@ -295,11 +297,16 @@ def mission(adapter,executor,out,seed=pilot.SEED,attempts=3,code_mode='spec',lit
         locked_source=(out/(selected['id']+'.py')).read_text()
         if sha(locked_source)!=lock['source_sha256']:raise RuntimeError('source_lock_mismatch')
         result,rows=score(d,TEST,locked_source,executor,selected['compiled'],pilot.DEV_END)
-        save(out/'heldout_predictions.json',[{'week':t,'synthetic_count':y,'mean':mu} for t,y,mu in rows])
-        log('heldout_scored',metrics=result)
+        baseline_source=(out/'baseline.py').read_text()
+        if sha(baseline_source)!=lock['baseline_sha256']:raise RuntimeError('baseline_lock_mismatch')
+        baseline_result,baseline_rows=(result,rows) if selected['id']=='baseline' else score(d,TEST,baseline_source,executor,True,pilot.DEV_END)
+        save(out/'heldout_predictions.json',[{'week':t,'synthetic_count':y,'mean':mu,'baseline_mean':b[2]} for (t,y,mu),b in zip(rows,baseline_rows)])
+        log('heldout_scored',metrics=result,baseline=baseline_result)
         summary={'status':'SYNTHETIC_FIXTURE_ONLY' if isinstance(adapter,Fixture) else 'SYNTHETIC_LIVE_ONLY',
                  'backend':adapter.name,'code_mode':code_mode,'execution':executor.mode,'calls':calls,
-                 'selected':selected['id'],'development':lock['development'],'heldout':result,
+                 'selected':selected['id'],'development':lock['development'],'heldout':result,'heldout_baseline':baseline_result,
+                 'heldout_nll_delta_vs_baseline':result['nll']-baseline_result['nll'],
+                 'generated_candidates_succeeded':len(candidates)-1,
                  'rejected':sum(x['event']=='candidate_rejected' for x in events),'usage':getattr(adapter,'usage',[]),
                  'limitations':'Public synthetic generator; no true blinding, real data, verified literature claims or architecture comparison.'}
         save(out/'summary.json',summary)
@@ -308,6 +315,8 @@ def mission(adapter,executor,out,seed=pilot.SEED,attempts=3,code_mode='spec',lit
                 '| Candidate | Development NLL | Development MAE |','|---|---:|---:|']
         for c in candidates:report.append('| '+c['id']+' | '+format(c['metrics']['nll'],'.6f')+' | '+format(c['metrics']['mae'],'.6f')+' |')
         report.extend(['','Held-out score (synthetic only): '+canonical(result),'',
+                       'Prespecified held-out baseline: '+canonical(baseline_result),
+                       'NLL delta vs baseline (lower is better): '+format(summary['heldout_nll_delta_vs_baseline'],'.6f'),
                        'Rejected candidates: '+str(summary['rejected']),summary['limitations'],
                        'See audit.jsonl and model_lock.json for hypotheses, review, code and evidence provenance.'])
         (out/'report.md').write_text('\n'.join(report)+'\n')
