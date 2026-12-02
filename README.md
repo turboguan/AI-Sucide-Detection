@@ -2,7 +2,7 @@
 
 **From Scientific Literature to Real-World Validation**
 
-Research prototype v0.3 — aggregate public-health surveillance, with Hong Kong suicide mortality as a proposed case study.
+Research prototype v0.4 — aggregate public-health surveillance, with Hong Kong suicide mortality as a proposed case study.
 
 ## Current status
 
@@ -30,11 +30,22 @@ Use `--mode single` or `--mode fixed` with distinct output directories for the o
 
 See [v0.3 documentation](docs/V0.3_AUTONOMOUS_LAB.md) for setup, limitations and output formats. The fixture is not an AI experiment.
 
+## Literature-guided research (v0.4)
+
+Build a local PubMed snapshot with your NCBI contact email configured:
+
+```bash
+python -m research.literature --per-query 100 --out data/pubmed_snapshot.json
+python -m research.autonomous_lab --backend fixture --mode dynamic --literature data/pubmed_snapshot.json --out local_runs/v04-fixture
+```
+
+This is a bounded literature sample. Paul Yip author-name matches need identity verification. Abstracts remain local by default. See [v0.4 documentation](docs/V0.4_LITERATURE_INTELLIGENCE.md) for the evidence audit and planned benchmark. Live data and live model behaviour have not yet been validated.
+
 ## Research roadmap
 
 - v0.2: reproducible synthetic pilot and baseline tests.
 - v0.3: implemented bounded PI orchestration, structured task allocation, audited synthetic tools and three organisation modes; live API validation pending.
-- v0.4: literature ingestion and evidence provenance.
+- v0.4: bounded PubMed corpus snapshots, PI-directed evidence search and citation membership validation; live API validation pending.
 - v0.5: closed-loop experimentation and revision.
 - v0.6: single-agent, fixed-team, and dynamic-team comparisons.
 - v0.7: independent real-world validation, conditional on ethics and data approvals.
