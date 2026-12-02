@@ -39,9 +39,17 @@ class NowcastingTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 n.mission(n.Fixture(),e,Path(root)/'run',code_mode='python')
 
+    def test_compiler_provenance_gate(self):
+        e=n.Executor()
+        source=n.compile_method(n.BASELINE)
+        self.assertTrue(n.trusted_compiler_source(source))
+        self.assertFalse(n.trusted_compiler_source(source+'\n# tampered'))
+        with self.assertRaisesRegex(n.ExecutionError,'requires_docker'):
+            e.run('print("arbitrary code")',{},compiled=True)
+
     def test_output_contract(self):
         e=n.Executor()
-        # Trusted test programs deliberately violate the worker contract.
+        # Noncompiler programs must be rejected before execution, even with the flag.
         for source in ['print("{}")','print(\'{"mean":-1}\')','print("x"*9000)']:
             with self.assertRaises(n.ExecutionError):e.run(source,{},compiled=True)
 
@@ -70,6 +78,40 @@ class NowcastingTests(unittest.TestCase):
             proposals=[c for s,c in a.stages if s=='propose']
             self.assertIn('invalid_ridge',proposals[1]['feedback'])
             self.assertTrue((out/'report.md').is_file())
+
+    def test_integrated_organisations(self):
+        with tempfile.TemporaryDirectory() as root:
+            for mode in ('single','fixed','dynamic'):
+                out=Path(root)/mode
+                result=n.mission(n.Fixture(),n.Executor(),out,mode=mode)
+                events=[json.loads(x) for x in (out/'audit.jsonl').read_text().splitlines()]
+                teams=[x['roles'] for x in events if x['event']=='team']
+                self.assertEqual(result['mode'],mode)
+                self.assertEqual(result['calls'],{'single':6,'fixed':15,'dynamic':15}[mode])
+                self.assertEqual(len(teams),3)
+                if mode=='dynamic':self.assertNotEqual(teams[0],teams[1])
+                if mode=='single':self.assertEqual(teams,[[],[],[]])
+                if mode=='fixed':self.assertEqual(teams[0],teams[1])
+                self.assertEqual(result['rejected'],1)
+
+    def test_call_budget_aborts_before_lock(self):
+        with tempfile.TemporaryDirectory() as root:
+            out=Path(root)/'run'
+            with self.assertRaisesRegex(RuntimeError,'model_call_budget_exhausted'):
+                n.mission(n.Fixture(),n.Executor(),out,mode='dynamic',budget=1)
+            self.assertFalse((out/'model_lock.json').exists())
+            self.assertFalse((out/'heldout_predictions.json').exists())
+
+    def test_literature_integrated_with_team(self):
+        from test_literature import fixture_snapshot
+        with tempfile.TemporaryDirectory() as root:
+            root=Path(root); fixture_snapshot(root/'snapshot.json')
+            index=n.EvidenceIndex(root/'snapshot.json')
+            result=n.mission(n.Fixture(),n.Executor(),root/'run',mode='dynamic',literature=index)
+            lock=json.loads((root/'run'/'model_lock.json').read_text())
+            self.assertEqual(lock['literature_sha256'],index.snapshot_sha256)
+            self.assertEqual(result['calls'],18)
+            self.assertTrue(any(x['evidence_ids']==['PMID:999001'] for x in lock['development']))
 
     def test_invalid_evidence_id_rejected(self):
         class Bad(n.Fixture):
