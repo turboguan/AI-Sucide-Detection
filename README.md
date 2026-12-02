@@ -2,7 +2,7 @@
 
 **From Scientific Literature to Real-World Validation**
 
-Research prototype v0.4 — aggregate public-health surveillance, with Hong Kong suicide mortality as a proposed case study.
+Research prototype v0.5 — aggregate public-health surveillance, with Hong Kong suicide mortality as a proposed case study.
 
 ## Current status
 
@@ -41,12 +41,20 @@ python -m research.autonomous_lab --backend fixture --mode dynamic --literature 
 
 This is a bounded literature sample. Paul Yip author-name matches need identity verification. Abstracts remain local by default. See [v0.4 documentation](docs/V0.4_LITERATURE_INTELLIGENCE.md) for the evidence audit and planned benchmark. Live data and live model behaviour have not yet been validated.
 
+## Autonomous coding for nowcasting (v0.5)
+
+```bash
+python -m research.nowcasting_lab --backend fixture --out local_runs/nowcast-fixture-001
+```
+
+The fixture exercises method generation, execution, failure correction and locked synthetic evaluation. Direct model-generated Python requires a trusted digest-pinned Docker image and live credentials; no host execution fallback. See [v0.5 documentation](docs/V0.5_NOWCASTING_LAB.md). No real-world or live-agent efficacy claims.
+
 ## Research roadmap
 
 - v0.2: reproducible synthetic pilot and baseline tests.
 - v0.3: implemented bounded PI orchestration, structured task allocation, audited synthetic tools and three organisation modes; live API validation pending.
 - v0.4: bounded PubMed corpus snapshots, PI-directed evidence search and citation membership validation; live API validation pending.
-- v0.5: closed-loop experimentation and revision.
+- v0.5: nowcasting hypothesis, constrained model compiler, opt-in Docker-only direct Python generation, failure feedback and locked evaluation; live execution validation pending.
 - v0.6: single-agent, fixed-team, and dynamic-team comparisons.
 - v0.7: independent real-world validation, conditional on ethics and data approvals.
 
