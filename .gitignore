@@ -1,0 +1,30 @@
+# Python / local credentials
+__pycache__/
+*.py[cod]
+.venv/
+.env
+.env.*
+!.env.example
+.ipynb_checkpoints/
+.pytest_cache/
+.DS_Store
+# Restricted or licensed data: never commit
+/data/
+/private/
+/restricted/
+/credentials/
+/local_runs/
+*.pem
+*.key
+# Local research outputs: publish only after review
+/outputs/
+/figures/
+# LaTeX build artefacts
+*.aux
+*.log
+*.out
+*.fls
+*.fdb_latexmk
+*.synctex.gz
+/main.pdf
+/supplement.pdf
