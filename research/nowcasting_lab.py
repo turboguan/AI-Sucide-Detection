@@ -17,6 +17,7 @@ import tempfile
 import time
 import uuid
 from urllib.request import Request, urlopen
+from urllib.parse import urlsplit
 
 from . import pilot
 from .literature import EvidenceIndex
@@ -101,6 +102,19 @@ print(json.dumps({"mean":max(.01,min(10000,mu))},allow_nan=False))
 
 def compile_method(spec):
     return TEMPLATE.replace('SPEC_JSON',repr(canonical(validate_spec(spec))),1)
+
+
+def method_signature(spec):
+    """Canonical effective parameters; ignore feature order and inactive parameters."""
+    spec=validate_spec(spec)
+    active={'family':spec['family'],'features':sorted(spec['features']),
+            'half_life':float(spec['half_life'])}
+    if spec['family']=='kernel':
+        if spec['features']:active['bandwidth']=float(spec['bandwidth'])
+        active['shrinkage']=float(spec['shrinkage'])
+    elif spec['features']:
+        active['ridge']=float(spec['ridge'])
+    return sha(canonical(active))
 
 
 def trusted_compiler_source(source):
@@ -221,8 +235,12 @@ class Live:
         self.key=os.environ.get('OPENAI_API_KEY')
         if not self.key or not model:raise ValueError('configure_OPENAI_API_KEY_and_OPENAI_MODEL')
         self.name,self.code_mode,self.usage=model,code_mode,[]
+        self.base_url=os.environ.get('OPENAI_BASE_URL','https://api.openai.com/v1').rstrip('/')
+        u=urlsplit(self.base_url)
+        if u.scheme!='https' or not u.hostname or u.username or u.password or u.query or u.fragment:
+            raise ValueError('invalid_OPENAI_BASE_URL')
     def ask(self,stage,context):
-        schema={'team':{'roles':['statistics'],'rationale':'team composition justification'},'expert':{'rationale':'specialist recommendation, assumptions and limitations'},'query':{'query':'short topical search'},'review':{'decision':'revise or stop','rationale':'method and leakage review'},
+        schema={'team':{'roles':['statistics'],'rationale':'team composition justification'},'expert':{'rationale':'specialist recommendation, assumptions and limitations'},'query':{'query':'short topical search'},'review':{'decision':'revise, explore or stop','rationale':'method and leakage review; justify research continuation separately from candidate adoption'},
                 'propose':{'hypothesis':'testable hypothesis','rationale':'method and limitations','evidence_ids':[],
                            **({'spec':BASELINE} if self.code_mode=='spec' else {'source':'complete standard-library Python program'})}}[stage]
         system=('You are a research agent for synthetic aggregate weekly mortality nowcasting. No individual predictions or real-world claims. '
@@ -231,23 +249,26 @@ class Live:
                 'Print exactly {"mean":positive finite number between 0.01 and 10000}. Standard library only. No network, file access, external processes, or attempts to infer hidden labels. '
                 'For specs use family kernel or log_ridge, distinct features from season/proxy/trend, bandwidth .1-10, half_life 4-520, shrinkage 0-100, ridge .01-100. '
                 'Select one to three distinct roles from literature, statistics, signals, engineering, public_health when asked to form a team. Expert calls advise the PI; only PI proposes executable code. '
+                'Use research_history to avoid previously attempted methods and learn from failed or inferior candidates. '
+                'A poor candidate is not by itself a reason to end research; distinguish revising a method, exploring an alternative and recommending termination. '
                 'The Poisson log score is a working evaluation distribution, not a claim that the data follow Poisson. State uncertainty and limitations.')
         msg={'stage':stage,'schema':schema,'context':context}
         body={'model':self.name,'messages':[{'role':'system','content':system},{'role':'user','content':canonical(msg)}],
               'response_format':{'type':'json_object'},'max_completion_tokens':3500}
-        req=Request('https://api.openai.com/v1/chat/completions',data=canonical(body).encode(),headers={'Authorization':'Bearer '+self.key,'Content-Type':'application/json'},method='POST')
+        req=Request(self.base_url+'/chat/completions',data=canonical(body).encode(),headers={'Authorization':'Bearer '+self.key,'Content-Type':'application/json'},method='POST')
         with urlopen(req,timeout=90) as response: result=json.load(response)
         self.usage.append({'model':result.get('model',self.name),'usage':result.get('usage',{})})
         return json.loads(result['choices'][0]['message']['content'])
 
 
-def mission(adapter,executor,out,seed=pilot.SEED,attempts=3,code_mode='spec',literature=None,mode='single',budget=40):
+def mission(adapter,executor,out,seed=pilot.SEED,attempts=3,code_mode='spec',literature=None,mode='single',budget=40,min_attempts=1):
     if not 1<=attempts<=5 or code_mode not in ('spec','python'):raise ValueError('invalid_run_settings')
+    if type(min_attempts) is not int or not 1<=min_attempts<=attempts:raise ValueError('invalid_min_attempts')
     if mode not in ('single','fixed','dynamic') or type(budget) is not int or not 1<=budget<=40:raise ValueError('invalid_organisation_or_budget')
     if code_mode=='python' and executor.mode!='docker':raise ValueError('untrusted_code_requires_docker')
     if code_mode=='python' and isinstance(adapter,Fixture):raise ValueError('fixture_supports_spec_only')
     out=Path(out);out.mkdir(parents=True,exist_ok=False)
-    d=pilot.synthetic(seed); events=[]; candidates=[]; feedback=''; calls=0
+    d=pilot.synthetic(seed); events=[]; candidates=[]; feedback=''; calls=0; history=[]; seen=set(); stop_reason='max_attempts'
     def log(event,**fields):
         row={'sequence':len(events)+1,'event':event,**fields};events.append(row)
         with (out/'audit.jsonl').open('a',encoding='utf-8') as f:f.write(canonical(row)+'\n')
@@ -260,9 +281,10 @@ def mission(adapter,executor,out,seed=pilot.SEED,attempts=3,code_mode='spec',lit
         log('agent_output',stage=stage,response=result)
         return result
     log('start',backend=adapter.name,execution=executor.mode,code_mode=code_mode,seed=seed,mode=mode,call_budget=budget,
-        development_origins=list(DEV),test_origins=list(TEST),literature_sha256=getattr(literature,'snapshot_sha256',None))
+        max_attempts=attempts,min_attempts=min_attempts,development_origins=list(DEV),test_origins=list(TEST),literature_sha256=getattr(literature,'snapshot_sha256',None))
     try:
         base=compile_method(BASELINE)
+        seen.add(method_signature(BASELINE) if code_mode=='spec' else sha(base))
         (out/'baseline.py').write_text(base)
         m,_=score(d,DEV,base,executor,True,pilot.DEV_END)
         candidates.append({'id':'baseline','source':base,'compiled':True,'metrics':m,'evidence_ids':[]})
@@ -270,23 +292,25 @@ def mission(adapter,executor,out,seed=pilot.SEED,attempts=3,code_mode='spec',lit
         for i in range(1,attempts+1):
             hits=[]
             if literature is not None:
-                q=ask('query',attempt=i,feedback=feedback).get('query')
+                q=ask('query',attempt=i,feedback=feedback,research_history=history).get('query')
                 hits=literature.search(q,limit=5);log('literature',attempt=i,query=q,hits=hits)
             prior=[{k:v for k,v in c.items() if k!='source'} for c in candidates]
             team=[] if mode=='single' else ['statistics','signals','engineering']
             if mode=='dynamic':
-                assignment=ask('team',attempt=i,feedback=feedback,development=prior,literature=hits)
+                assignment=ask('team',attempt=i,feedback=feedback,development=prior,literature=hits,research_history=history)
                 team=assignment.get('roles')
                 if not isinstance(team,list) or not 1<=len(team)<=3 or any(not isinstance(x,str) or x not in ROLES for x in team) or len(set(team))!=len(team):raise ValueError('invalid_team')
             log('team',attempt=i,roles=team)
             opinions=[]
             for role in team:
-                opinion=ask('expert',role=role,attempt=i,feedback=feedback,development=prior,literature=hits)
+                opinion=ask('expert',role=role,attempt=i,feedback=feedback,development=prior,literature=hits,research_history=history)
                 if not isinstance(opinion.get('rationale'),str) or not opinion['rationale'].strip() or len(opinion['rationale'])>4000:raise ValueError('invalid_expert_opinion')
                 opinions.append({'role':role,'rationale':opinion['rationale']})
-            p=ask('propose',attempt=i,feedback=feedback,development=prior,literature=hits,team=team,opinions=opinions,
+            p=ask('propose',attempt=i,feedback=feedback,development=prior,literature=hits,team=team,opinions=opinions,research_history=history,
                   mission='Estimate weekly synthetic aggregate count using information available at each origin.')
             attempt_id='candidate_'+str(i)
+            record={'attempt':i,'id':attempt_id,'team':team,'hypothesis':str(p.get('hypothesis',''))[:4000],
+                    'spec':p.get('spec') if code_mode=='spec' else None}
             try:
                 ids=p.get('evidence_ids')
                 allowed={x['id'] for x in hits}
@@ -296,28 +320,53 @@ def mission(adapter,executor,out,seed=pilot.SEED,attempts=3,code_mode='spec',lit
                     if not isinstance(p.get(k),str) or not p[k].strip() or len(p[k])>4000:raise ValueError('invalid_'+k)
                 source=compile_method(p.get('spec')) if code_mode=='spec' else p.get('source')
                 if not isinstance(source,str) or len(source.encode())>MAX_SOURCE:raise ValueError('invalid_source')
+                signature=method_signature(p['spec']) if code_mode=='spec' else sha(source)
+                record['method_signature']=signature
+                if signature in seen:raise ValueError('duplicate_method')
+                seen.add(signature)
                 (out/(attempt_id+'.py')).write_text(source)
                 m,_=score(d,DEV,source,executor,code_mode=='spec',pilot.DEV_END)
                 candidates.append({'id':attempt_id,'source':source,'compiled':code_mode=='spec','metrics':m,'evidence_ids':ids})
+                record.update(status='evaluated',metrics=m,source_sha256=sha(source),evidence_ids=ids,
+                              baseline_nll_delta=m['nll']-candidates[0]['metrics']['nll'])
                 feedback='Development completed: '+canonical(m)
                 log('development',id=attempt_id,metrics=m,source_sha256=sha(source),evidence_ids=ids)
             except (ValueError,ExecutionError) as e:
                 # Only bounded error categories, not raw worker stderr or secrets.
                 feedback='Candidate rejected: '+str(e)[:160]
+                record.update(status='rejected',reason=feedback)
                 log('candidate_rejected',id=attempt_id,reason=feedback)
             review=ask('review',role='pi' if mode=='single' else 'reviewer',attempt=i,feedback=feedback,proposal=p,
-                       development=[{k:v for k,v in c.items() if k!='source'} for c in candidates])
-            if review.get('decision') not in ('stop','revise') or not isinstance(review.get('rationale'),str):
+                       development=[{k:v for k,v in c.items() if k!='source'} for c in candidates],research_history=history)
+            if review.get('decision') not in ('stop','revise','explore') or not isinstance(review.get('rationale'),str):
                 raise ValueError('invalid_review')
             feedback+='; reviewer: '+review['rationale'][:2000]
             log('review',attempt=i,decision=review['decision'])
-            if review['decision']=='stop':break
+            requested=review['decision']
+            if i==attempts:
+                effective='stop'; stop_reason='max_attempts'
+            elif requested=='stop' and i>=min_attempts:
+                effective='stop'; stop_reason='reviewer_stop'
+            elif requested=='stop':
+                effective='explore'
+            else:
+                effective=requested
+            record.update(reviewer_decision=requested,reviewer_rationale=review['rationale'][:2000],
+                          controller_decision=effective)
+            history.append(record)
+            log('research_decision',attempt=i,requested=requested,effective=effective,
+                minimum_override=requested=='stop' and effective!='stop',
+                reason=stop_reason if effective=='stop' else 'minimum_exploration' if requested=='stop' else 'reviewer_continue')
+            save(out/'research_history.json',history)
+            if effective=='stop':break
+            feedback+='; controller: '+effective+'; propose a distinct method using the recorded results and failures.'
         selected=min(candidates,key=lambda c:(c['metrics']['nll'],c['id']))
         lock={'selected':selected['id'],'source_sha256':sha(selected['source']),'seed':seed,'code_mode':code_mode,
               'development':[{k:v for k,v in c.items() if k!='source'} for c in candidates],
               'literature_sha256':getattr(literature,'snapshot_sha256',None),'test_origins':list(TEST),
               'selection_rule':'minimum development Poisson NLL; ties by ID',
-              'mode':mode,'call_budget':budget,'baseline_sha256':sha(base),'controller_sha256':sha(Path(__file__).read_text()),
+              'mode':mode,'call_budget':budget,'min_attempts':min_attempts,'max_attempts':attempts,'attempts_completed':len(history),
+              'stop_reason':stop_reason,'history_sha256':sha(canonical(history)),'baseline_sha256':sha(base),'controller_sha256':sha(Path(__file__).read_text()),
               'generator_sha256':sha(Path(pilot.__file__).read_text()),'execution':executor.mode,'image':executor.image}
         save(out/'model_lock.json',lock)
         log('model_locked',selected=selected['id'],source_sha256=lock['source_sha256'])
@@ -335,6 +384,10 @@ def mission(adapter,executor,out,seed=pilot.SEED,attempts=3,code_mode='spec',lit
                  'backend':adapter.name,'code_mode':code_mode,'execution':executor.mode,'calls':calls,'mode':mode,'call_budget':budget,
                  'selected':selected['id'],'development':lock['development'],'heldout':result,'heldout_baseline':baseline_result,
                  'heldout_nll_delta_vs_baseline':result['nll']-baseline_result['nll'],
+                 'min_attempts':min_attempts,'max_attempts':attempts,'attempts_completed':len(history),'stop_reason':stop_reason,
+                 'minimum_overrides':sum(x['event']=='research_decision' and x['minimum_override'] for x in events),
+                 'duplicate_rejections':sum(x['event']=='candidate_rejected' and 'duplicate_method' in x['reason'] for x in events),
+                 'reported_models':sorted({str(x.get('model','')) for x in getattr(adapter,'usage',[])}),
                  'generated_candidates_succeeded':len(candidates)-1,
                  'rejected':sum(x['event']=='candidate_rejected' for x in events),'usage':getattr(adapter,'usage',[]),
                  'limitations':'Public synthetic generator; no true blinding, real data, verified literature claims or architecture comparison.'}
@@ -346,7 +399,9 @@ def mission(adapter,executor,out,seed=pilot.SEED,attempts=3,code_mode='spec',lit
         report.extend(['','Held-out score (synthetic only): '+canonical(result),'',
                        'Prespecified held-out baseline: '+canonical(baseline_result),
                        'NLL delta vs baseline (lower is better): '+format(summary['heldout_nll_delta_vs_baseline'],'.6f'),
-                       'Rejected candidates: '+str(summary['rejected']),summary['limitations'],
+                       'Rejected candidates: '+str(summary['rejected']),
+                       'Completed research attempts: '+str(len(history))+'; termination: '+stop_reason,
+                       'Minimum-exploration overrides: '+str(summary['minimum_overrides']),summary['limitations'],
                        'See audit.jsonl and model_lock.json for hypotheses, review, code and evidence provenance.'])
         (out/'report.md').write_text('\n'.join(report)+'\n')
         return summary
@@ -366,13 +421,14 @@ def main():
     p.add_argument('--literature',type=Path)
     p.add_argument('--seed',type=int,default=pilot.SEED)
     p.add_argument('--attempts',type=int,default=3)
+    p.add_argument('--min-attempts',type=int,default=1,help='minimum attempted rounds before reviewer stop is honored')
     p.add_argument('--mode',choices=['single','fixed','dynamic'],default='single')
     p.add_argument('--budget',type=int,default=40)
     a=p.parse_args()
     e=Executor(a.execution,a.image)
     adapter=Fixture() if a.backend=='fixture' else Live(a.model,a.code_mode)
     index=EvidenceIndex(a.literature) if a.literature else None
-    print(json.dumps(mission(adapter,e,a.out,a.seed,a.attempts,a.code_mode,index,a.mode,a.budget),indent=2))
+    print(json.dumps(mission(adapter,e,a.out,a.seed,a.attempts,a.code_mode,index,a.mode,a.budget,a.min_attempts),indent=2))
 
 
 if __name__=='__main__':main()
